@@ -853,6 +853,29 @@ def test_execute_model_accepts_bare_diffusion_output_from_single_request_pipelin
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("dummy", [False, True])
+def test_execute_model_marks_dummy_forward_context(monkeypatch, dummy):
+    from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
+
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    request = _make_request()
+    if dummy:
+        request.request_id = f"{DUMMY_DIFFUSION_REQUEST_ID}/profile"
+    observed = []
+
+    @contextmanager
+    def capture_context(**kwargs):
+        observed.append(kwargs["is_dummy_run"])
+        yield
+
+    monkeypatch.setattr(model_runner_module, "set_forward_context", capture_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    DiffusionModelRunner.execute_model(runner, request)
+    assert observed == [dummy]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_profile_run_executes_forward_without_scheduler_kv_validation(monkeypatch):
     runner = _make_runner(cache_backend=None, cache_backend_name="none")
     request = _make_request()

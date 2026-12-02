@@ -869,6 +869,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     paged_kv_runtime=paged_kv_runtime,
                     paged_kv_cached_prefix_len=paged_kv_cached_prefix_len,
                     in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
+                    is_dummy_run=all(OmniDiffusionRequest.is_dummy_run_request_id(req.request_id) for req in reqs),
                 ),
                 paged_kv_context,
                 request_cancellation_scope(

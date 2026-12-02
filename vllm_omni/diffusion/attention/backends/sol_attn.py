@@ -4,6 +4,7 @@
 
 import math
 from functools import cache
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -11,6 +12,9 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionBackend, At
 from vllm_omni.diffusion.attention.backends.cudnn_attn import CuDNNAttentionImpl
 from vllm_omni.diffusion.attention.capabilities import AttentionComputation
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.ops.sol_token_order import SolTokenOrder
 
 
 @cache
@@ -117,6 +121,7 @@ class SolAttentionImpl(AttentionImpl):
         prefix: str = "",
         qkv_layout: str | None = None,
         backend_kwargs: dict | None = None,
+        role: str = "",
         **extra_impl_args,
     ) -> None:
         kv_heads = num_heads if num_kv_heads is None else num_kv_heads
@@ -148,6 +153,36 @@ class SolAttentionImpl(AttentionImpl):
             raise ValueError("SOL_ATTN start_step must be a nonnegative integer.")
         if self.stop_step is not None and (type(self.stop_step) is not int or self.stop_step <= self.start_step):
             raise ValueError("SOL_ATTN stop_step must be an integer greater than start_step.")
+        self._token_order: SolTokenOrder | None = None
+        policy_path = kwargs.get("policy_path")
+        if policy_path is not None:
+            from vllm_omni.diffusion.attention.ops.sol_token_order import SolTokenOrder as TokenOrder
+            from vllm_omni.diffusion.attention.ops.sol_token_order import load_policy
+            from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+
+            parts = role.split(".")
+            if (
+                len(parts) != 4
+                or parts[0] != "gen_layers"
+                or not parts[1].isdigit()
+                or parts[2:] != ["cross_attention", "attn"]
+            ):
+                raise ValueError("SOL policies require an exact Cosmos3 gen_layers.<index>.cross_attention.attn role.")
+            policy = load_policy(policy_path)
+            if policy.tau != self.tau or self.thresh_type != "diag":
+                raise ValueError("SOL policy tau and diag routing must match the fitted configuration.")
+            config = get_current_diffusion_config_or_none()
+            if config is not None:
+                if (
+                    config.model_class_name not in ("Cosmos3OmniDiffusersPipeline", "Cosmos3OmniPipeline")
+                    or not config.enforce_eager
+                    or config.num_gpus != 1
+                    or config.cache_backend not in (None, "none")
+                    or config.max_num_seqs != 1
+                    or config.diffusion_kv_mode.value != "dense_legacy"
+                ):
+                    raise ValueError("SOL policies require eager single-GPU Cosmos3, one request, and caches disabled.")
+            self._token_order = TokenOrder(policy, int(parts[1]), num_heads)
         self._dense_attention = (
             CuDNNAttentionImpl(
                 num_heads=num_heads,
@@ -158,7 +193,7 @@ class SolAttentionImpl(AttentionImpl):
                 prefix=prefix,
                 backend_explicit=True,
             )
-            if self.start_step or self.stop_step is not None
+            if self.start_step or self.stop_step is not None or self._token_order is not None
             else None
         )
 
@@ -169,8 +204,15 @@ class SolAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        ctx = get_forward_context() if self._dense_attention is not None and is_forward_context_available() else None
+        if self._token_order is not None:
+            if ctx is None:
+                raise RuntimeError("SOL policy requires a Cosmos3 forward context.")
+            if ctx.is_dummy_run:
+                assert self._dense_attention is not None
+                return self._dense_attention.forward_cuda(query, key, value, attn_metadata)
         if self._dense_attention is not None:
-            step = get_forward_context().denoise_step_idx if is_forward_context_available() else None
+            step = ctx.denoise_step_idx if ctx is not None else None
             if step is None:
                 raise RuntimeError("Step-gated SOL_ATTN requires a current denoising step in ForwardContext.")
             if step < self.start_step or (self.stop_step is not None and step >= self.stop_step):
@@ -211,7 +253,29 @@ class SolAttentionImpl(AttentionImpl):
             raise ValueError("SOL_ATTN requires BF16 Q/K/V.")
         if query.device != key.device or query.device != value.device:
             raise ValueError("SOL_ATTN Q/K/V devices must match.")
-        return _sol_attention_op(
+        inverse = None
+        if self._token_order is not None:
+            from vllm_omni.diffusion.attention.ops.sol_policy_kernels import gather_kv
+
+            assert ctx is not None
+            if attn_metadata is not None and (
+                any(
+                    getattr(attn_metadata, name) is not None
+                    for name in ("joint_query", "joint_key", "joint_value", "query_ranges", "cross_query_mask")
+                )
+                or set(attn_metadata.extra) - {"sol_kv_prefix_length"}
+            ):
+                raise ValueError("SOL policy accepts only unmasked text-prefix metadata.")
+            if ctx.sol_video_grid is None or math.prod(ctx.sol_video_grid) != query.shape[1] or query.shape[0] != 1:
+                raise ValueError("SOL policy requires one Cosmos3 video grid without action, sound, or controls.")
+            if torch.compiler.is_compiling():
+                raise ValueError("SOL policy supports eager execution only.")
+            interval = self._token_order.policy.range_index(ctx.denoise_step_idx, ctx.total_denoise_steps)
+            qi, ki, inverse = self._token_order.indices(ctx.sol_video_grid, kv_prefix_length, query.device, interval)
+            # Per-query-head KV orders expand native GQA heads exactly once.
+            query = query.gather(1, qi[None, :, :, None].expand_as(query))
+            key, value = gather_kv(key, value, ki, kv_prefix_length)
+        output = _sol_attention_op(
             query.contiguous(),
             key.contiguous(),
             value.contiguous(),
@@ -220,3 +284,6 @@ class SolAttentionImpl(AttentionImpl):
             self.thresh_type,
             kv_prefix_length,
         )
+        if inverse is not None:
+            return output.gather(1, inverse[None, :, :, None].expand_as(output))
+        return output

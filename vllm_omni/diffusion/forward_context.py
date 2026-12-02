@@ -51,6 +51,9 @@ class ForwardContext:
     denoise_step_idx: int | None = None
     denoise_timestep: float | None = None
     total_denoise_steps: int | None = None
+    # Actual Cosmos3 patch-token grid, scoped to one GEN stack execution.
+    sol_video_grid: tuple[int, int, int] | None = None
+    is_dummy_run: bool = False
     # Per-request reference latent for img2img DiT models (e.g. Ming)
     ref_latent: torch.Tensor | None = None
     # Per-request projected direct-VLM condition (e.g., Ming-Image). For now for bsz 1.
@@ -198,6 +201,7 @@ def create_forward_context(
     in_diffusion_kv_memory_profile: bool = False,
     split_text_embed_in_sp: bool = False,
     denoise_step_idx: int | None = None,
+    is_dummy_run: bool = False,
 ):
     return ForwardContext(
         vllm_config=vllm_config,
@@ -208,6 +212,7 @@ def create_forward_context(
         in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
         split_text_embed_in_sp=split_text_embed_in_sp,
         denoise_step_idx=denoise_step_idx,
+        is_dummy_run=is_dummy_run,
     )
 
 
@@ -236,6 +241,7 @@ def set_forward_context(
     in_diffusion_kv_memory_profile: bool = False,
     split_text_embed_in_sp: bool = False,
     denoise_step_idx: int | None = None,
+    is_dummy_run: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, split_text_embed_in_sp, etc.
@@ -250,6 +256,7 @@ def set_forward_context(
         in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
         split_text_embed_in_sp=split_text_embed_in_sp,
         denoise_step_idx=denoise_step_idx,
+        is_dummy_run=is_dummy_run,
     )
     # vLLM CustomOp dispatch (e.g. QKVParallelLinear) requires a global
     # vLLM config set via set_current_vllm_config().

@@ -2143,7 +2143,7 @@ class BlockSparseSpec:
 
 @dataclass
 class SolAttentionSpec:
-    """Routing controls for the SOL CuTe DSL backend; no offline calibration.
+    """Routing controls and an optional pre-fitted Cosmos3 token-order policy.
 
     SOL runs for steps in [start_step, stop_step). Other steps use dense cuDNN.
     The default range covers every denoising step.
@@ -2153,6 +2153,7 @@ class SolAttentionSpec:
     thresh_type: str = "diag"
     start_step: int = 0
     stop_step: int | None = None
+    policy_path: str | None = None
 
     def __post_init__(self) -> None:
         self.tau = float(self.tau)
@@ -2164,6 +2165,8 @@ class SolAttentionSpec:
             raise ValueError("sol.start_step must be a nonnegative integer.")
         if self.stop_step is not None and (type(self.stop_step) is not int or self.stop_step <= self.start_step):
             raise ValueError("sol.stop_step must be an integer greater than start_step.")
+        if self.policy_path is not None and (not isinstance(self.policy_path, str) or not self.policy_path.strip()):
+            raise ValueError("sol.policy_path must be a nonempty path string.")
 
 
 @dataclass
@@ -2241,6 +2244,8 @@ class AttentionSpec:
                 kw["start_step"] = self.sol.start_step
             if self.sol.stop_step is not None:
                 kw["stop_step"] = self.sol.stop_step
+            if self.sol.policy_path is not None:
+                kw["policy_path"] = self.sol.policy_path
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":

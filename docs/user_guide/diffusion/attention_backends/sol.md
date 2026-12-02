@@ -60,6 +60,78 @@ Exact per-role entries still select the eligible layers. The adapter wraps the
 SOL kernel in a custom operator for `torch.compile`; warm up each input shape
 before CUDA graph capture so JIT compilation finishes outside capture.
 
+## Frozen Cosmos3 token-order policy
+
+Set `sol.policy_path` on exact `gen_layers.<index>.cross_attention.attn`
+roles to deploy a pre-fitted policy. There is no fitting or calibration during
+startup or generation. Omitting `policy_path` retains existing SOL behavior.
+
+The policy wrapper calls the same `_sol_attention_op()` dispatcher as ordinary
+SOL attention. It does not select a precision, load an attention kernel, or
+maintain a separate launch/compilation cache. An existing patch to that operator
+continues to supply the custom kernel and its wrapper. Reordered Q/K/V, scale,
+tau, threshold type, and text-prefix length are passed through its usual
+signature. The operator retains responsibility for preprocessing and prefix
+query padding.
+
+The initial policy wrapper supports eager single-GPU Cosmos3, one request,
+BF16 Q/K/V inputs, head dimension 128, and a single video grid. Supported
+hardware and attention arithmetic are determined by the selected SOL operator.
+This path does not support masks, packing, action/sound/control tokens,
+distributed execution, transformer caching, or compiled/CUDA graph execution.
+Configure `enforce_eager=True`, `num_gpus=1`, `max_num_seqs=1`, and
+`cache_backend="none"` in the diffusion config.
+
+For example, this attention configuration selects only GEN layer zero:
+
+```json
+{
+  "default": {"backend": "CUDNN_ATTN"},
+  "per_role": {
+    "gen_layers.0.cross_attention.attn": {
+      "backend": "SOL_ATTN",
+      "sol": {
+        "tau": 1.0,
+        "thresh_type": "diag",
+        "policy_path": "/models/cosmos3/policy.shared.json"
+      }
+    }
+  }
+}
+```
+
+Add exact-role entries for the other layers you want to select. Other layers
+retain their configured backend, including dense causal UND attention.
+
+Workers validate `production_routing=true` and `policy_branch="shared"`, and require complete
+layer/head/range coverage for every selected layer, consistent `pair`,
+`q_order`, and `kv_order` fields, and inclusive `step_ranges` starting at zero.
+The configured tau must match the artifact and `thresh_type` must be `diag`.
+Fitting metadata such as `fitting_kernel` describes how the choices were
+calibrated; it never changes dispatch. Deploy with the corresponding custom
+kernel/wrapper installed at `_sol_attention_op()`. This wrapper does not inspect
+or override that implementation. Branch-specific policies are unsupported.
+
+The runtime requires the fitted schedule length: for
+`step_ranges=[[0,17],[18,34]]`, use **35 inference steps**. Both CFG branches
+use the same table. Startup dummy requests stay dense, as do steps excluded by
+`start_step`/`stop_step`. An invalid artifact or an unsupported real request
+raises an error rather than silently disabling the policy.
+
+Q and K/V layouts are applied independently per head after normalization and
+RoPE. The fused K/V gather preserves the fixed text prefix and expands native
+GQA heads once. The output is restored using Q's inverse before projection.
+Geometric cells contain 64 tokens; prefix alignment and boundary fragments
+match fitting. Reordering does not change position embeddings or promise a
+fixed sparsity ratio.
+
+Artifacts are loaded once per worker, and startup logs include their SHA256.
+Layout caches are bounded and keyed by grid, prefix and device, with per-layer
+range selections. Use an absolute policy path accessible to the worker and
+restart workers after replacing the file. Tensor gathers still run each call;
+validate generation quality and end-to-end latency for your workload before
+claiming a speedup.
+
 ## Cosmos3 PAI runner
 
 From the repository root, run one cached prompt/image pair with seed zero:

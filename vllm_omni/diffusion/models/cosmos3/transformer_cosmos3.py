@@ -2439,14 +2439,23 @@ class Cosmos3VFMTransformer(nn.Module):
         """
         if prep.freqs_gen is None:
             raise RuntimeError("Cosmos3 GEN inputs must go through _shard_gen_prep before the stack.")
-        return self._run_gen_layers(
-            prep.hidden_gen,
-            freqs_gen=prep.freqs_gen,
-            # Multi-control attention runs unsharded, so there is nothing to gather.
-            gather_output=not prep.use_multi_control_attention and not prep.defer_gen_gather,
-            control_token_sizes=prep.multi_control_token_sizes,
-            control_weights=prep.multi_control_weights,
-        )
+        ctx = get_forward_context() if is_forward_context_available() else None
+        previous_grid = ctx.sol_video_grid if ctx is not None else None
+        if ctx is not None:
+            hp, wp, _, _ = self._pad_to_patch_size(prep.h, prep.w)
+            ctx.sol_video_grid = None if prep.has_control or prep.has_action or prep.has_sound else (prep.t, hp, wp)
+        try:
+            return self._run_gen_layers(
+                prep.hidden_gen,
+                freqs_gen=prep.freqs_gen,
+                # Multi-control attention runs unsharded, so there is nothing to gather.
+                gather_output=not prep.use_multi_control_attention and not prep.defer_gen_gather,
+                control_token_sizes=prep.multi_control_token_sizes,
+                control_weights=prep.multi_control_weights,
+            )
+        finally:
+            if ctx is not None:
+                ctx.sol_video_grid = previous_grid
 
     def _run_gen_stack(self, prep: _GenPrepared) -> torch.Tensor:
         """Execute the cacheable GEN stack, including final norm."""

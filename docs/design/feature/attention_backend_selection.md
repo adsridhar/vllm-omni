@@ -79,6 +79,19 @@ preserve common `self` or `cross` policies. A model also decides whether its
 path is compatible with automatic TRTLLM selection, because only the model
 knows whether masking and packing satisfy the kernel contract.
 
+An optional `AttentionSpec.sol.policy_path` selects a frozen Cosmos3
+token-order policy within `SOL_ATTN`; it does not register another
+backend or replace attention modules after loading. Exact GEN roles identify
+policy layers. Cosmos3 publishes its real patch grid for the GEN stack and
+the fitted schedule's current and total steps through `ForwardContext`; the
+runner marks dummy requests explicitly. The policy path preserves native
+input-head validation, expands KV once during per-head reordering, calls the
+existing `_sol_attention_op()` dispatcher, and restores Q order before returning.
+Fitting metadata never selects a kernel or precision; installed custom operator
+patches retain responsibility for attention arithmetic and launching.
+Its eager, single-GPU limits and artifact validation
+are documented in the [SOL guide](../../user_guide/diffusion/attention_backends/sol.md#frozen-cosmos3-token-order-policy).
+
 ### Model-owned implementation specializations
 
 Use `Attention(..., impl_overrides={backend_name: implementation_class})`
