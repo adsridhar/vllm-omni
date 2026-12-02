@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Wan Morton geometry and position-preserving attention checks."""
 
+import math
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +11,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.diffusion.data import AttentionConfig, parse_attention_config
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig, parse_attention_config
+from vllm_omni.diffusion.forward_context import ForwardContext
 from vllm_omni.diffusion.models.wan2_2.morton import morton3d_permutation
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -56,14 +58,23 @@ def test_wan_token_order_config_round_trip_and_default() -> None:
         AttentionConfig(wan_token_order="unknown")
 
 
-def test_wan_forward_reorders_tokens_and_rope_and_restores_output() -> None:
+@pytest.mark.parametrize("learned_policy", [False, True])
+@pytest.mark.parametrize("patch_size", [(1, 1, 1), (1, 2, 2)])
+def test_wan_forward_reorders_tokens_and_rope_and_restores_output(
+    learned_policy: bool,
+    patch_size: tuple[int, int, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from vllm_omni.diffusion.models.wan2_2 import wan2_2_transformer as wan
 
+    monkeypatch.setattr(OmniDiffusionConfig, "_resolve_master_port", lambda self: 29500)
     grid = (3, 5, 7)
     tokens = 105
     seen: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
     class Block(torch.nn.Module):
+        fail = False
+
         def forward(
             self,
             hidden: torch.Tensor,
@@ -74,19 +85,23 @@ def test_wan_forward_reorders_tokens_and_rope_and_restores_output() -> None:
             shape: tuple[int, int, int],
             preserve: bool,
         ) -> torch.Tensor:  # hidden [B,S,C], text [B,L,C], rotary two [1,S,1,C] -> [B,S,C]
+            assert context.sol_video_grid == grid
+            if self.fail:
+                raise RuntimeError("synthetic Wan block failure")
             seen.append((hidden.clone(), rotary[0].clone(), text.clone()))
             return hidden + rotary[0][:, :, 0, :]  # [B,S,C]
 
-    hidden = torch.arange(4 * tokens, dtype=torch.float32).reshape(1, 4, *grid)  # [B,C,T,H,W]
+    latent_grid = tuple(dim * patch for dim, patch in zip(grid, patch_size))
+    hidden = torch.arange(4 * math.prod(latent_grid), dtype=torch.float32).reshape(1, 4, *latent_grid)  # [B,C,T,H,W]
     text = torch.randn(1, 7, 4)  # [B,L,C]
     positions = torch.arange(tokens).float().view(1, tokens, 1, 1).expand(1, tokens, 1, 8)  # [1,S,1,2*C]
     conditioning = torch.zeros(1, 4)  # [B,C]
     model = SimpleNamespace(
-        config=SimpleNamespace(patch_size=(1, 1, 1)),
+        config=SimpleNamespace(patch_size=patch_size),
         _cached_rope_resolution=None,
         _cached_rope_emb=None,
         rope=lambda _: (positions, positions),
-        patch_embedding=torch.nn.Identity(),
+        patch_embedding=torch.nn.AvgPool3d(patch_size, stride=patch_size),
         _sp_shard_point=torch.nn.Identity(),
         condition_embedder=lambda *args, **kwargs: (conditioning, conditioning, text, None),
         timestep_proj_prepare=lambda value, _: value,
@@ -98,8 +113,13 @@ def test_wan_forward_reorders_tokens_and_rope_and_restores_output() -> None:
         norm_out=lambda value, scale, shift: value,
         proj_out=torch.nn.Identity(),
     )
-    config = SimpleNamespace(parallel_config=None, diffusion_attention_config=AttentionConfig())
-    context = SimpleNamespace(omni_diffusion_config=config)
+    attention_config = (
+        AttentionConfig(per_role={"self": {"backend": "SOL_ATTN", "sol": {"policy_path": "/unused/policy.json"}}})
+        if learned_policy
+        else AttentionConfig()
+    )
+    config = OmniDiffusionConfig(model="", diffusion_attention_config=attention_config)
+    context = ForwardContext(omni_diffusion_config=config, sol_video_grid=(1, 1, 1))
     with (
         patch.object(wan, "get_forward_context", return_value=context),
         patch.object(wan, "is_pipeline_first_stage", return_value=True),
@@ -108,9 +128,26 @@ def test_wan_forward_reorders_tokens_and_rope_and_restores_output() -> None:
     ):
         native = wan.WanTransformer3DModel.forward(model, hidden, torch.tensor([1]), text).sample  # [B,C,T,H,W]
         native_hidden, native_rope, _ = seen[0]  # [B,S,C], [1,S,1,C], [B,L,C]
+        torch.testing.assert_close(native_hidden, model.patch_embedding(hidden).flatten(2).transpose(1, 2))
+        torch.testing.assert_close(native_rope, positions[..., 0::2])
+        assert context.sol_video_grid == (1, 1, 1)
         seen.clear()
         config.diffusion_attention_config = AttentionConfig(wan_token_order="morton3d")
         output = wan.WanTransformer3DModel.forward(model, hidden, torch.tensor([1]), text).sample  # [B,C,T,H,W]
+        assert context.sol_video_grid == (1, 1, 1)
+        # Also reject an ordering conflict introduced after config construction.
+        config.diffusion_attention_config.per_role["self"] = AttentionSpec(
+            backend="SOL_ATTN",
+            sol={"policy_path": "/unused/policy.json"},
+        )
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            wan.WanTransformer3DModel.forward(model, hidden, torch.tensor([1]), text)
+        assert context.sol_video_grid == (1, 1, 1)
+        config.diffusion_attention_config = AttentionConfig()
+        model.blocks[1].fail = True
+        with pytest.raises(RuntimeError, match="synthetic Wan block failure"):
+            wan.WanTransformer3DModel.forward(model, hidden, torch.tensor([1]), text)
+        assert context.sol_video_grid == (1, 1, 1)
     perm, _ = morton3d_permutation(grid, hidden.device)  # [S], [S]
     torch.testing.assert_close(seen[0][0], native_hidden[:, perm])
     torch.testing.assert_close(seen[0][1], native_rope[:, perm])

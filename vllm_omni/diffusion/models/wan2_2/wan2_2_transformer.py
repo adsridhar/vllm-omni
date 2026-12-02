@@ -1197,7 +1197,9 @@ class WanTransformer3DModel(nn.Module):
                 parallel_config.sequence_parallel_size,
             )
 
-        morton_order = ctx.omni_diffusion_config.diffusion_attention_config.wan_token_order == "morton3d"
+        attention_config = ctx.omni_diffusion_config.diffusion_attention_config
+        attention_config.validate_wan_token_order()
+        morton_order = attention_config.wan_token_order == "morton3d"
         if morton_order:
             if (
                 get_pipeline_parallel_world_size() != 1
@@ -1222,16 +1224,21 @@ class WanTransformer3DModel(nn.Module):
         # Preserve the post-patch (T, H, W) grid so VSA can partition
         # the flattened DiT sequence into spatiotemporal blocks.
         vsa_dit_seq_shape = (post_patch_num_frames, post_patch_height, post_patch_width)
-        for block in self.blocks[self.start_layer : self.end_layer]:
-            hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                timestep_proj,
-                rotary_emb,
-                hidden_states_mask,
-                vsa_dit_seq_shape,
-                self.preserve_vsa_all_blocks,
-            )
+        previous_grid = ctx.sol_video_grid
+        ctx.sol_video_grid = vsa_dit_seq_shape
+        try:
+            for block in self.blocks[self.start_layer : self.end_layer]:
+                hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    timestep_proj,
+                    rotary_emb,
+                    hidden_states_mask,
+                    vsa_dit_seq_shape,
+                    self.preserve_vsa_all_blocks,
+                )
+        finally:
+            ctx.sol_video_grid = previous_grid
 
         if morton_order:
             hidden_states = hidden_states.index_select(1, inverse)  # [B,S,C]

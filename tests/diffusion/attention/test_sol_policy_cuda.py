@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from tests.diffusion.attention.test_sol_token_order import _reference_gather
 from tests.diffusion.attention.test_sol_token_order import policy_data as policy_data
 from tests.diffusion.attention.test_sol_token_order import policy_path as policy_path
+from tests.diffusion.attention.test_sol_wan_policy import wan_policy_path as wan_policy_path
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.backends import sol_attn as sol
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -55,6 +56,43 @@ def test_policy_cuda_uses_patched_operator(
     step: int,
     prefix: int,
 ) -> None:
+    _check_policy_dispatch(
+        policy_path,
+        monkeypatch,
+        "gen_layers.0.cross_attention.attn",
+        step,
+        35,
+        prefix,
+        AttentionMetadata(extra={"sol_kv_prefix_length": prefix}),
+    )
+
+
+@pytest.mark.parametrize("step", [24, 25])
+def test_wan_policy_cuda_uses_patched_operator(
+    wan_policy_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: int,
+) -> None:
+    _check_policy_dispatch(
+        wan_policy_path,
+        monkeypatch,
+        "blocks.1.attn1",
+        step,
+        50,
+        0,
+        AttentionMetadata(extra={"vsa_dit_seq_shape": (3, 9, 17)}),
+    )
+
+
+def _check_policy_dispatch(
+    policy_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    step: int,
+    total_steps: int,
+    prefix: int,
+    metadata: AttentionMetadata,
+) -> None:
     calls = []
 
     def patched_op(q, k, v, scale, tau, thresh_type, kv_prefix_length):
@@ -71,7 +109,7 @@ def test_policy_cuda_uses_patched_operator(
         128,
         0.1,
         num_kv_heads=2,
-        role="gen_layers.0.cross_attention.attn",
+        role=role,
         backend_kwargs={"policy_path": str(policy_path)},
     )
     monkeypatch.setattr(sol, "_sol_attention_op", patched_op)
@@ -80,8 +118,8 @@ def test_policy_cuda_uses_patched_operator(
     k, v = (torch.randn(1, 459 + prefix, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(2))
     with set_forward_context(denoise_step_idx=step):
         ctx = get_forward_context()
-        ctx.sol_video_grid, ctx.total_denoise_steps = (3, 9, 17), 35
-        output = impl.forward_cuda(q, k, v, AttentionMetadata(extra={"sol_kv_prefix_length": prefix}))
+        ctx.sol_video_grid, ctx.total_denoise_steps = (3, 9, 17), total_steps
+        output = impl.forward_cuda(q, k, v, metadata)
     expected = F.scaled_dot_product_attention(
         q.transpose(1, 2),
         k.repeat_interleave(2, 2).transpose(1, 2),

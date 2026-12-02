@@ -154,6 +154,8 @@ class SolAttentionImpl(AttentionImpl):
         if self.stop_step is not None and (type(self.stop_step) is not int or self.stop_step <= self.start_step):
             raise ValueError("SOL_ATTN stop_step must be an integer greater than start_step.")
         self._token_order: SolTokenOrder | None = None
+        self._policy_dense_layer = False
+        self._wan_policy = False
         policy_path = kwargs.get("policy_path")
         if policy_path is not None:
             from vllm_omni.diffusion.attention.ops.sol_token_order import SolTokenOrder as TokenOrder
@@ -161,28 +163,47 @@ class SolAttentionImpl(AttentionImpl):
             from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 
             parts = role.split(".")
-            if (
-                len(parts) != 4
-                or parts[0] != "gen_layers"
-                or not parts[1].isdigit()
-                or parts[2:] != ["cross_attention", "attn"]
-            ):
-                raise ValueError("SOL policies require an exact Cosmos3 gen_layers.<index>.cross_attention.attn role.")
+            cosmos_role = len(parts) == 4 and parts[0] == "gen_layers" and parts[2:] == ["cross_attention", "attn"]
+            wan_role = len(parts) == 3 and parts[0] == "blocks" and parts[2] == "attn1"
+            if not (cosmos_role or wan_role) or not parts[1].isdigit():
+                raise ValueError(
+                    "SOL policies require gen_layers.<index>.cross_attention.attn or blocks.<index>.attn1; "
+                    "text cross-attention is excluded."
+                )
             policy = load_policy(policy_path)
             if policy.tau != self.tau or self.thresh_type != "diag":
                 raise ValueError("SOL policy tau and diag routing must match the fitted configuration.")
             config = get_current_diffusion_config_or_none()
             if config is not None:
                 if (
-                    config.model_class_name not in ("Cosmos3OmniDiffusersPipeline", "Cosmos3OmniPipeline")
+                    config.model_class_name
+                    not in ("Cosmos3OmniDiffusersPipeline", "Cosmos3OmniPipeline", "WanPipeline")
                     or not config.enforce_eager
                     or config.num_gpus != 1
                     or config.cache_backend not in (None, "none")
                     or config.max_num_seqs != 1
                     or config.diffusion_kv_mode.value != "dense_legacy"
                 ):
-                    raise ValueError("SOL policies require eager single-GPU Cosmos3, one request, and caches disabled.")
-            self._token_order = TokenOrder(policy, int(parts[1]), num_heads)
+                    raise ValueError(
+                        "SOL policies require eager single-GPU Cosmos3 or Wan, one request, and caches disabled."
+                    )
+                parallel = config.parallel_config
+                if (
+                    parallel.world_size != 1
+                    or parallel.use_hsdp
+                    or parallel.enable_expert_parallel
+                    or parallel.vae_patch_parallel_size != 1
+                    or parallel.text_encoder_tp_size != 1
+                ):
+                    raise ValueError("SOL policies require all parallelism to be disabled.")
+            layer = int(parts[1])
+            self._wan_policy = wan_role
+            self._policy_dense_layer = layer in policy.dense_layers
+            self.start_step = max(self.start_step, policy.dense_steps)
+            if self.stop_step is not None and self.stop_step <= self.start_step:
+                raise ValueError("SOL stop_step must exceed the policy's dense warmup steps.")
+            if not self._policy_dense_layer:
+                self._token_order = TokenOrder(policy, layer, num_heads)
         self._dense_attention = (
             CuDNNAttentionImpl(
                 num_heads=num_heads,
@@ -193,7 +214,10 @@ class SolAttentionImpl(AttentionImpl):
                 prefix=prefix,
                 backend_explicit=True,
             )
-            if self.start_step or self.stop_step is not None or self._token_order is not None
+            if self.start_step
+            or self.stop_step is not None
+            or self._token_order is not None
+            or self._policy_dense_layer
             else None
         )
 
@@ -205,10 +229,10 @@ class SolAttentionImpl(AttentionImpl):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         ctx = get_forward_context() if self._dense_attention is not None and is_forward_context_available() else None
-        if self._token_order is not None:
+        if self._token_order is not None or self._policy_dense_layer:
             if ctx is None:
-                raise RuntimeError("SOL policy requires a Cosmos3 forward context.")
-            if ctx.is_dummy_run:
+                raise RuntimeError("SOL policy requires a Cosmos3 or Wan forward context.")
+            if ctx.is_dummy_run or self._policy_dense_layer:
                 assert self._dense_attention is not None
                 return self._dense_attention.forward_cuda(query, key, value, attn_metadata)
         if self._dense_attention is not None:
@@ -258,16 +282,25 @@ class SolAttentionImpl(AttentionImpl):
             from vllm_omni.diffusion.attention.ops.sol_policy_kernels import gather_kv
 
             assert ctx is not None
+            allowed_extra = {"sol_kv_prefix_length"}
+            if self._wan_policy:
+                allowed_extra.add("vsa_dit_seq_shape")
+                if (
+                    attn_metadata is not None
+                    and "vsa_dit_seq_shape" in attn_metadata.extra
+                    and attn_metadata.extra["vsa_dit_seq_shape"] != ctx.sol_video_grid
+                ):
+                    raise ValueError("Wan SOL policy metadata must match the actual patch-token grid.")
             if attn_metadata is not None and (
                 any(
                     getattr(attn_metadata, name) is not None
                     for name in ("joint_query", "joint_key", "joint_value", "query_ranges", "cross_query_mask")
                 )
-                or set(attn_metadata.extra) - {"sol_kv_prefix_length"}
+                or set(attn_metadata.extra) - allowed_extra
             ):
                 raise ValueError("SOL policy accepts only unmasked text-prefix metadata.")
             if ctx.sol_video_grid is None or math.prod(ctx.sol_video_grid) != query.shape[1] or query.shape[0] != 1:
-                raise ValueError("SOL policy requires one Cosmos3 video grid without action, sound, or controls.")
+                raise ValueError("SOL policy requires one video grid without action, sound, or controls.")
             if torch.compiler.is_compiling():
                 raise ValueError("SOL policy supports eager execution only.")
             interval = self._token_order.policy.range_index(ctx.denoise_step_idx, ctx.total_denoise_steps)

@@ -74,6 +74,11 @@ def test_policy_config_round_trip(policy_path: Path) -> None:
         ("production_routing", False),
         ("tau", float("nan")),
         ("num_ranges", 3),
+        ("num_steps", 50),
+        ("dense_steps", -1),
+        ("dense_steps", 36),
+        ("dense_layers", [0, 0]),
+        ("dense_layers", [True]),
         ("step_ranges", [[0, 17], [19, 34]]),
         ("entries", []),
     ],
@@ -276,7 +281,7 @@ def test_policy_rejects_role_or_routing_mismatch(policy_path: Path, role: str, o
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("model_class_name", "WanPipeline"),
+        ("model_class_name", "UnsupportedPipeline"),
         ("enforce_eager", False),
         ("num_gpus", 2),
         ("cache_backend", "tea_cache"),

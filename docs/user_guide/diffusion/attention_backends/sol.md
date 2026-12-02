@@ -60,10 +60,11 @@ Exact per-role entries still select the eligible layers. The adapter wraps the
 SOL kernel in a custom operator for `torch.compile`; warm up each input shape
 before CUDA graph capture so JIT compilation finishes outside capture.
 
-## Frozen Cosmos3 token-order policy
+## Frozen Cosmos3 and Wan token-order policies
 
-Set `sol.policy_path` on exact `gen_layers.<index>.cross_attention.attn`
-roles to deploy a pre-fitted policy. There is no fitting or calibration during
+Set `sol.policy_path` on Cosmos3 `gen_layers.<index>.cross_attention.attn`
+or Wan `blocks.<index>.attn1` roles to deploy a pre-fitted policy. Text
+cross-attention is excluded. There is no fitting or calibration during
 startup or generation. Omitting `policy_path` retains existing SOL behavior.
 
 The policy wrapper calls the same `_sol_attention_op()` dispatcher as ordinary
@@ -74,7 +75,7 @@ tau, threshold type, and text-prefix length are passed through its usual
 signature. The operator retains responsibility for preprocessing and prefix
 query padding.
 
-The initial policy wrapper supports eager single-GPU Cosmos3, one request,
+The policy wrapper supports eager single-GPU Cosmos3 or `WanPipeline`, one request,
 BF16 Q/K/V inputs, head dimension 128, and a single video grid. Supported
 hardware and attention arithmetic are determined by the selected SOL operator.
 This path does not support masks, packing, action/sound/control tokens,
@@ -115,7 +116,11 @@ or override that implementation. Branch-specific policies are unsupported.
 The runtime requires the fitted schedule length: for
 `step_ranges=[[0,17],[18,34]]`, use **35 inference steps**. Both CFG branches
 use the same table. Startup dummy requests stay dense, as do steps excluded by
-`start_step`/`stop_step`. An invalid artifact or an unsupported real request
+`start_step`/`stop_step`. Optional artifact fields `dense_steps` and `dense_layers`
+enforce dense warmup steps and excluded blocks. `start_step` can extend the
+warmup; it cannot shorten the artifact's warmup. `num_steps`, when present,
+must agree with the inclusive `step_ranges`.
+An invalid artifact or an unsupported real request
 raises an error rather than silently disabling the policy.
 
 Q and K/V layouts are applied independently per head after normalization and
@@ -131,6 +136,44 @@ range selections. Use an absolute policy path accessible to the worker and
 restart workers after replacing the file. Tensor gathers still run each call;
 validate generation quality and end-to-end latency for your workload before
 claiming a speedup.
+
+### Wan deployment
+
+Wan policies use the same schema. For a 50-step policy with
+`step_ranges=[[0,24],[25,49]]`, `dense_steps=10`, and `dense_layers=[0]`,
+use **50 inference steps**. Steps 0–9, block 0, and text cross-attention remain
+dense. The native T2V pipeline publishes the actual post-patch `(T,H,W)` grid,
+current step index, and total schedule length. Learned Q/KV orderings run inside
+SOL after Q/K normalization and RoPE; outputs return to native Q order before
+projection.
+
+```json
+{
+  "wan_token_order": "native",
+  "default": {"backend": "CUDNN_ATTN"},
+  "per_role": {
+    "self": {
+      "backend": "SOL_ATTN",
+      "sol": {"policy_path": "/models/wan/policy.shared.json"}
+    },
+    "blocks.0.attn1": {"backend": "CUDNN_ATTN"},
+    "cross": {"backend": "CUDNN_ATTN"}
+  }
+}
+```
+
+Explicit block entries can select a subset instead of the `self` category.
+Artifact exclusions also keep block 0 dense when the `self` category includes it;
+excluded blocks do not need learned entries. Keep caching and all parallelism
+disabled. The separate image-to-video, VACE, S2V, and DMD pipelines are outside
+this policy deployment path.
+
+Learned ordering **replaces global Morton ordering**. Configurations combining
+`policy_path` with `wan_token_order="morton3d"` are rejected both during
+configuration and before the transformer stack executes. Wan retains native
+tokens and native RoPE rows around that stack. Precision and custom kernels
+continue to be selected by the existing `_sol_attention_op()` patch; this
+integration includes no private attention kernel implementation.
 
 ## Cosmos3 PAI runner
 

@@ -51,7 +51,7 @@ class ForwardContext:
     denoise_step_idx: int | None = None
     denoise_timestep: float | None = None
     total_denoise_steps: int | None = None
-    # Actual Cosmos3 patch-token grid, scoped to one GEN stack execution.
+    # Actual patch-token grid, scoped to one Cosmos3 GEN or Wan block stack.
     sol_video_grid: tuple[int, int, int] | None = None
     is_dummy_run: bool = False
     # Per-request reference latent for img2img DiT models (e.g. Ming)

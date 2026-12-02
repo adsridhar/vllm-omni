@@ -2302,8 +2302,6 @@ class AttentionConfig:
     wan_token_order: str = "native"
 
     def __post_init__(self) -> None:
-        if self.wan_token_order not in ("native", "morton3d"):
-            raise ValueError("wan_token_order must be 'native' or 'morton3d'.")
         if self.default is not None:
             self.default = self._coerce_spec_or_none(self.default, "default")
 
@@ -2313,6 +2311,17 @@ class AttentionConfig:
             if spec is not None:
                 normalized_per_role[role_key] = spec
         self.per_role = normalized_per_role
+        self.validate_wan_token_order()
+
+    def validate_wan_token_order(self) -> None:
+        """Reject invalid ordering or Morton composition, including after mutation."""
+        if self.wan_token_order not in ("native", "morton3d"):
+            raise ValueError("wan_token_order must be 'native' or 'morton3d'.")
+        if self.wan_token_order == "morton3d" and any(
+            spec is not None and spec.sol is not None and spec.sol.policy_path is not None
+            for spec in (self.default, *self.per_role.values())
+        ):
+            raise ValueError("Wan learned SOL policy ordering and global Morton ordering are mutually exclusive.")
 
     @staticmethod
     def _coerce_spec(spec_data: Any, field_name: str) -> AttentionSpec:

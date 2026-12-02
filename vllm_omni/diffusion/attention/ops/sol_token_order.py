@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Load frozen Cosmos3 SOL policies and build prefix-aligned geometric layouts.
+"""Load frozen Cosmos3/Wan SOL policies and build geometric token layouts.
 
 Shared production policies supply token orderings, never kernel selection. This
 module contains no calibration or fitting code. Artifacts are immutable for a worker's
@@ -66,6 +66,8 @@ class SolTokenOrderPolicy:
     tau: float
     step_ranges: tuple[tuple[int, int], ...]
     entries: tuple[tuple[int, int, int, str, str], ...]
+    dense_steps: int = 0
+    dense_layers: tuple[int, ...] = ()
 
     def choices(self, layer: int, heads: int) -> tuple[tuple[tuple[str, str], ...], ...]:
         """Require complete head coverage for each range of a selected layer."""
@@ -118,6 +120,18 @@ def load_policy(path: str) -> SolTokenOrderPolicy:
         ):
             raise ValueError("SOL policy step_ranges must be contiguous inclusive ranges starting at zero.")
         next_step = interval[1] + 1
+    if data.get("num_steps", next_step) != next_step:
+        raise ValueError("SOL policy num_steps must match step_ranges.")
+    dense_steps = data.get("dense_steps", 0)
+    dense_layers = data.get("dense_layers", [])
+    if type(dense_steps) is not int or not 0 <= dense_steps <= next_step:
+        raise ValueError("SOL policy dense_steps must be within the fitted schedule.")
+    if (
+        not isinstance(dense_layers, list)
+        or any(type(layer) is not int or layer < 0 for layer in dense_layers)
+        or len(set(dense_layers)) != len(dense_layers)
+    ):
+        raise ValueError("SOL policy dense_layers must be unique nonnegative layer indices.")
     rows = data.get("entries")
     if not isinstance(rows, list) or not rows:
         raise ValueError("SOL policy entries must be nonempty.")
@@ -152,7 +166,12 @@ def load_policy(path: str) -> SolTokenOrderPolicy:
         seen.add(key)
         entries.append((*key, q, k))
     policy = SolTokenOrderPolicy(
-        hashlib.sha256(raw).hexdigest(), float(tau), tuple(tuple(x) for x in ranges), tuple(entries)
+        hashlib.sha256(raw).hexdigest(),
+        float(tau),
+        tuple(tuple(x) for x in ranges),
+        tuple(entries),
+        dense_steps,
+        tuple(dense_layers),
     )
     logger.info("Loaded frozen SOL token-order policy %s (sha256=%s)", path, policy.sha256)
     return policy

@@ -12,7 +12,7 @@ from torch import nn
 
 import vllm_omni.diffusion.cache.cachedit.model_specific as cd_model_specific
 from vllm_omni.config.stage_config import DiffusionStageRole
-from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.data import DiffusionCacheConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.media import VideoTensorEncoding, VideoTensorLayout, VideoValueRange
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline, build_wan_scheduler
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
@@ -28,6 +28,7 @@ def _cpu_pipeline_runtime(monkeypatch):
     # These lightweight pipelines have no accelerator or distributed groups.
     module = importlib.import_module("vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2")
     monkeypatch.setattr(module.current_omni_platform, "is_available", lambda: False)
+    monkeypatch.setattr(OmniDiffusionConfig, "_resolve_master_port", lambda self: 29500)
     monkeypatch.setattr("vllm_omni.diffusion.distributed.parallel_state._PP", SimpleNamespace(world_size=1))
 
 
@@ -484,6 +485,35 @@ def test_diffuse_runs_prediction_and_scheduler_for_each_timestep() -> None:
     assert torch.equal(result, torch.full_like(latents, 10.0))
 
 
+def test_diffuse_publishes_50_step_policy_schedule() -> None:
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    pipeline = _make_pipeline()
+    latents = torch.zeros(1, 1, 1, 2, 2)
+    observed = []
+
+    def predict(**kwargs):
+        ctx = get_forward_context()
+        observed.append((ctx.denoise_step_idx, ctx.total_denoise_steps))
+        return torch.zeros_like(latents)
+
+    pipeline.predict_noise_maybe_with_cfg = predict
+    pipeline.scheduler_step_maybe_with_cfg = lambda pred, t, current, cfg: current
+    with set_forward_context():
+        pipeline.diffuse(
+            latents=latents,
+            timesteps=torch.arange(50).flip(0),
+            prompt_embeds=torch.zeros(1, 8),
+            negative_prompt_embeds=None,
+            guidance_low=1.0,
+            guidance_high=1.0,
+            boundary_timestep=None,
+            dtype=torch.float32,
+            attention_kwargs={},
+        )
+    assert observed == [(step, 50) for step in range(50)]
+
+
 def test_cache_dit_expert_budgets_follow_each_request_schedule(monkeypatch) -> None:
     """Each expert's refreshed Cache-DiT budget must equal the steps diffuse() routes to it.
 
@@ -565,6 +595,7 @@ def test_runner_publishes_wan_step_context_across_requests(fail_first_request, m
         def forward(self, hidden_states, encoder_hidden_states, **kwargs):
             context = get_forward_context()
             assert context is contexts[-1]
+            assert context.total_denoise_steps == 3
             request_index = len(contexts) - 1
             step = context.denoise_step_idx
             positive = bool(encoder_hidden_states[0, 0, 0] > 0)
