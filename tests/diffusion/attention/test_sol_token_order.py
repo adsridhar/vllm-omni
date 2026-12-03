@@ -126,7 +126,7 @@ def test_policy_schedule_and_layer_coverage(policy_path: Path) -> None:
 def test_layout_preserves_every_token(name: str, grid: tuple[int, int, int], prefix: int) -> None:
     indices = layout_indices(grid, name, prefix)
     torch.testing.assert_close(indices.sort().values, torch.arange(indices.numel()))
-    if name != "THW":
+    if SHAPES[name] is not None:
         reserve = min((-prefix) % 64, indices.numel())
         torch.testing.assert_close(indices[:reserve], torch.arange(reserve))
 

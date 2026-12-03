@@ -24,6 +24,10 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan_video_1
 )
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.forward_context import (
+    set_forward_context_denoise_step_idx,
+    set_forward_context_denoise_total_steps,
+)
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.hunyuan_video.hunyuan_video_15_transformer import HunyuanVideo15Transformer3DModel
@@ -480,7 +484,9 @@ class HunyuanVideo15Pipeline(
         self._num_timesteps = len(timesteps)
 
         with self.progress_bar(total=len(timesteps)) as pbar:
+            set_forward_context_denoise_total_steps(len(timesteps))
             for i, t in enumerate(timesteps):
+                set_forward_context_denoise_step_idx(i)
                 self._current_timestep = t
 
                 latent_model_input = torch.cat([latents, cond_latents, mask], dim=1)

@@ -8,6 +8,7 @@ lifetime; replacing a policy requires restarting the worker.
 """
 
 import hashlib
+import itertools
 import json
 import math
 from dataclasses import dataclass
@@ -21,10 +22,15 @@ logger = init_logger(__name__)
 SHAPES = {
     "THW": None,
     "tile_1x8x8": (1, 8, 8),
+    "tile_1x4x16": (1, 4, 16),
     "tile_2x4x8": (2, 4, 8),
     "tile_4x4x4": (4, 4, 4),
     "tile_8x2x4": (8, 2, 4),
+    "tile_16x2x2": (16, 2, 2),
 }
+
+AXES = tuple("".join(order) for order in itertools.permutations("THW"))
+SHAPES.update({name: None for name in AXES})
 
 
 def layout_indices(grid: tuple[int, int, int], name: str, prefix: int = 0) -> torch.Tensor:
@@ -40,7 +46,7 @@ def layout_indices(grid: tuple[int, int, int], name: str, prefix: int = 0) -> to
     n = math.prod(grid)
     shape = SHAPES[name]
     if shape is None:
-        return torch.arange(n)
+        return torch.arange(n).reshape(grid).permute(tuple("THW".index(c) for c in name)).reshape(-1)
     reserve = min((-prefix) % 64, n)
     full: list[int] = []
     fringe: list[int] = []
@@ -212,3 +218,45 @@ class SolTokenOrder:
         # Expanded per-head indices are transient: retaining them per layer and
         # range would multiply index memory by the full transformer depth.
         return bank[qc].T, bank[kc].T, inverse[qc].T
+
+
+def hunyuan_video_inputs(query, key, value, metadata, grid):
+    """Normalize native [video|context] joint inputs to video Q and [text|video] KV.
+
+    Shared by deployment and external calibration observers; padded context
+    keys are excluded, while the caller retains native context query outputs.
+    """
+    if grid is None or len(grid) != 3 or any(x <= 0 for x in grid):
+        raise ValueError("Hunyuan SOL requires the actual patch-token grid.")
+    if query.ndim != 4 or query.shape != key.shape or key.shape != value.shape or query.shape[0] != 1:
+        raise ValueError("Hunyuan SOL requires equal BTHD joint inputs and one request.")
+    video = math.prod(grid)
+    if video > query.shape[1]:
+        raise ValueError("Hunyuan SOL grid exceeds the joint sequence.")
+    mask = None
+    if metadata is not None:
+        if (
+            any(
+                getattr(metadata, name) is not None
+                for name in (
+                    "joint_attn_mask",
+                    "joint_query",
+                    "joint_key",
+                    "joint_value",
+                    "full_attn_spans",
+                    "query_ranges",
+                    "packed_padding",
+                    "cross_query_mask",
+                )
+            )
+            or metadata.extra
+        ):
+            raise ValueError("Unsupported masked/packed Hunyuan joint attention.")
+        mask = metadata.attn_mask
+    context = torch.arange(video, query.shape[1], device=query.device)
+    if mask is not None:
+        if mask.dtype != torch.bool or tuple(mask.shape) != (1, query.shape[1]) or not bool(mask[:, :video].all()):
+            raise ValueError("Hunyuan SOL requires an unmasked video and a boolean context key mask.")
+        context = context[mask[0, video:]]
+    indices = torch.cat((context, torch.arange(video, device=query.device)))
+    return query[:, :video], key.index_select(1, indices), value.index_select(1, indices), context.numel()

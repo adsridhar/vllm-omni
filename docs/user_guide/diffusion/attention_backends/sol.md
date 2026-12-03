@@ -203,3 +203,26 @@ The runner resolves the checkpoint's generation layer count and selects SOL
 for the selected `gen_layers.<index>.cross_attention.attn` roles. Other roles use
 `CUDNN_ATTN`, including the causal UND path. Workers read the SOL controls from
 the saved manifest. No Skip-Softmax calibration file is needed.
+
+
+## HunyuanVideo 1.5 and extended layouts
+
+The eager single-GPU policy path also accepts
+`transformer_blocks.<index>.attn` roles in `HunyuanVideo15Pipeline`. The pipeline
+publishes the actual post-patch video grid and denoising schedule. SOL reorders
+only video queries and video K/V, with valid context keys held as a fixed exact
+prefix. Context queries retain native dense attention; masked context keys are
+excluded from video attention. Video masks, packed inputs and sequence
+parallelism remain unsupported. Both CFG branches use the same shared policy.
+
+Supported ordering names are the six axis orders (`THW`, `TWH`, `HTW`, `HWT`,
+`WTH`, `WHT`) and six 64-token geometric cells (`tile_1x8x8`, `tile_1x4x16`,
+`tile_2x4x8`, `tile_4x4x4`, `tile_8x2x4`, `tile_16x2x2`). Axis orders permute
+the complete video grid without reserving a geometric prefix fragment;
+geometric orders retain the fitter's prefix alignment and fringe behavior.
+
+Kernel dispatch remains the existing `_sol_attention_op()` seam. There is no
+kernel selector in the engine configuration or policy artifact interpretation.
+An external experiment may monkey-patch this operator in the worker; shared
+policies continue to supply ordering alone. Calibration and generation should
+use the same operator implementation and routing settings for a matched run.

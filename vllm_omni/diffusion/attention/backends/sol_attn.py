@@ -89,6 +89,13 @@ class SolAttentionBackend(AttentionBackend):
         if get_backend() not in ("cute_sm90", "cute_sm100", "cute_sm120"):
             raise ValueError("SOL_ATTN requires the SM90, SM100, or SM120 CuTe DSL backend.")
 
+    @classmethod
+    def supports_attention_mask(cls, attention_spec: object | None = None) -> bool:
+        # The Hunyuan joint adapter consumes its native 2D context-key mask.
+        # Other SOL roles reject masks in forward_cuda; 4D masks stay unsupported.
+        del attention_spec
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "SOL_ATTN"
@@ -156,6 +163,13 @@ class SolAttentionImpl(AttentionImpl):
         self._token_order: SolTokenOrder | None = None
         self._policy_dense_layer = False
         self._wan_policy = False
+        role_parts = role.split(".")
+        self._hunyuan_joint = (
+            len(role_parts) == 3
+            and role_parts[0] == "transformer_blocks"
+            and role_parts[1].isdigit()
+            and role_parts[2] == "attn"
+        )
         policy_path = kwargs.get("policy_path")
         if policy_path is not None:
             from vllm_omni.diffusion.attention.ops.sol_token_order import SolTokenOrder as TokenOrder
@@ -165,10 +179,10 @@ class SolAttentionImpl(AttentionImpl):
             parts = role.split(".")
             cosmos_role = len(parts) == 4 and parts[0] == "gen_layers" and parts[2:] == ["cross_attention", "attn"]
             wan_role = len(parts) == 3 and parts[0] == "blocks" and parts[2] == "attn1"
-            if not (cosmos_role or wan_role) or not parts[1].isdigit():
+            if not (cosmos_role or wan_role or self._hunyuan_joint) or not parts[1].isdigit():
                 raise ValueError(
                     "SOL policies require gen_layers.<index>.cross_attention.attn or blocks.<index>.attn1; "
-                    "text cross-attention is excluded."
+                    "or transformer_blocks.<index>.attn; text cross-attention is excluded."
                 )
             policy = load_policy(policy_path)
             if policy.tau != self.tau or self.thresh_type != "diag":
@@ -177,7 +191,12 @@ class SolAttentionImpl(AttentionImpl):
             if config is not None:
                 if (
                     config.model_class_name
-                    not in ("Cosmos3OmniDiffusersPipeline", "Cosmos3OmniPipeline", "WanPipeline")
+                    not in (
+                        "Cosmos3OmniDiffusersPipeline",
+                        "Cosmos3OmniPipeline",
+                        "WanPipeline",
+                        "HunyuanVideo15Pipeline",
+                    )
                     or not config.enforce_eager
                     or config.num_gpus != 1
                     or config.cache_backend not in (None, "none")
@@ -185,7 +204,8 @@ class SolAttentionImpl(AttentionImpl):
                     or config.diffusion_kv_mode.value != "dense_legacy"
                 ):
                     raise ValueError(
-                        "SOL policies require eager single-GPU Cosmos3 or Wan, one request, and caches disabled."
+                        "SOL policies require eager single-GPU Cosmos3, Wan or HunyuanVideo 1.5, "
+                        "one request, and caches disabled."
                     )
                 parallel = config.parallel_config
                 if (
@@ -214,7 +234,8 @@ class SolAttentionImpl(AttentionImpl):
                 prefix=prefix,
                 backend_explicit=True,
             )
-            if self.start_step
+            if self._hunyuan_joint
+            or self.start_step
             or self.stop_step is not None
             or self._token_order is not None
             or self._policy_dense_layer
@@ -241,6 +262,8 @@ class SolAttentionImpl(AttentionImpl):
                 raise RuntimeError("Step-gated SOL_ATTN requires a current denoising step in ForwardContext.")
             if step < self.start_step or (self.stop_step is not None and step >= self.stop_step):
                 return self._dense_attention.forward_cuda(query, key, value, attn_metadata)
+        if self._hunyuan_joint:
+            return self._forward_hunyuan(query, key, value, attn_metadata)
         kv_prefix_length = 0
         if attn_metadata is not None:
             extra = attn_metadata.extra
@@ -320,3 +343,37 @@ class SolAttentionImpl(AttentionImpl):
         if inverse is not None:
             return output.gather(1, inverse[None, :, :, None].expand_as(output))
         return output
+
+    def _forward_hunyuan(self, query, key, value, metadata):
+        """Keep context queries dense; apply SOL only to real video queries."""
+        from vllm_omni.diffusion.attention.ops.sol_token_order import hunyuan_video_inputs
+
+        ctx = get_forward_context()
+        video_q, prefix_k, prefix_v, prefix = hunyuan_video_inputs(query, key, value, metadata, ctx.sol_video_grid)
+        inverse = None
+        if self._token_order is not None:
+            from vllm_omni.diffusion.attention.ops.sol_policy_kernels import gather_kv
+
+            interval = self._token_order.policy.range_index(ctx.denoise_step_idx, ctx.total_denoise_steps)
+            qi, ki, inverse = self._token_order.indices(ctx.sol_video_grid, prefix, query.device, interval)
+            video_q = video_q.gather(1, qi[None, :, :, None].expand_as(video_q))
+            prefix_k, prefix_v = gather_kv(prefix_k, prefix_v, ki, prefix)
+        video_out = _sol_attention_op(
+            video_q.contiguous(),
+            prefix_k.contiguous(),
+            prefix_v.contiguous(),
+            self.softmax_scale,
+            self.tau,
+            self.thresh_type,
+            prefix,
+        )
+        if inverse is not None:
+            video_out = video_out.gather(1, inverse[None, :, :, None].expand_as(video_out))
+        video_tokens = video_q.shape[1]
+        if video_tokens == query.shape[1]:
+            return video_out
+        # Preserve every context query, including padded query rows. Only keys
+        # are masked in native Hunyuan joint attention.
+        assert self._dense_attention is not None
+        context = self._dense_attention.forward_cuda(query[:, video_tokens:], key, value, metadata)
+        return torch.cat((video_out, context), dim=1)

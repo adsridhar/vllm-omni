@@ -411,6 +411,8 @@ class HunyuanVideo15Attention(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
             num_kv_heads=self.to_qkv.num_kv_heads,
+            role=prefix,
+            role_category="self",
         )
 
     def forward(
@@ -902,16 +904,21 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
                 cuda_rms_norm=True,
             )
 
-        for block in self.transformer_blocks:
-            hidden_states, encoder_hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                temb,
-                encoder_attention_mask,
-                image_rotary_emb,
-                hidden_states_mask=hidden_states_mask,
-                qk_norm_rope_table=qk_norm_rope_table,
-            )
+        previous_grid = ctx.sol_video_grid
+        ctx.sol_video_grid = (post_patch_num_frames, post_patch_height, post_patch_width)
+        try:
+            for block in self.transformer_blocks:
+                hidden_states, encoder_hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    temb,
+                    encoder_attention_mask,
+                    image_rotary_emb,
+                    hidden_states_mask=hidden_states_mask,
+                    qk_norm_rope_table=qk_norm_rope_table,
+                )
+        finally:
+            ctx.sol_video_grid = previous_grid
 
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = self.proj_out(hidden_states)
